@@ -1,131 +1,86 @@
 # Decision Audit Engine
 
+A lightweight Python service for structured decision recording, canonical SHA-256 hash chaining, integrity verification, checkpoint export, and configurable confidence-threshold escalation.
 
-API Endpoint:
-https://decision-audit-engine-1.onrender.com
+> **Scope & Status:** This repository provides a **tamper-evident** (not immutable) SQLite-backed decision log with API-key authentication and automated verification tests. It is **not** claimed to be enterprise-ready or compliant with any specific regulatory framework.
 
-API Documentation:
-https://decision-audit-engine-1.onrender.com/docs
+## Guarantees and Limitations
 
-Production-grade AI decision logging system...
+### What This Service Verifies and Enforces
+- **Authentication boundary:** All `/api/*` endpoints require a matching `X-API-Key` or `Authorization: Bearer` token verified with `hmac.compare_digest`. If `API_KEY` is unset, protected routes fail closed with `503`.
+- **Strict input and provider validation:** Requests are size-bounded and parsed with strict JSON (`NaN`/`Infinity` rejected). Provider responses are validated against an exact schema (`decision`, `confidence`, `reasoning`) before anything is written; missing, malformed, or out-of-range outputs return `502` and are never persisted.
+- **Explicit escalation thresholds:** `threshold: 0.0` is honored explicitly (never treated as falsy). Escalation triggers strictly when `confidence < threshold`.
+- **Canonical versioned serialization (`schema_version = 2`):** Each entry hashes its `schema_version`, monotonic `seq`, `id`, `prev_hash`, authoritative UTC `created_at` timestamp, `prompt_sha256`, `prompt_length`, `context_sha256`, `decision`, `confidence`, `reasoning`, `escalated`, `escalation_reason`, `threshold_used`, and `model_used` using canonical JSON and SHA-256.
+- **Serialized appends & database constraints:** SQLite writes run in `BEGIN IMMEDIATE` transactions with `WAL` mode, `synchronous = FULL`, `busy_timeout = 5000`, and a singleton `chain_state` row. Database constraints enforce unique `seq`, unique `prev_hash`, unique `entry_hash`, range checks on `confidence` and `threshold_used`, and contiguous `prev_hash` linkage rules.
+- **Atomic rollback & authoritative timestamps:** Any failure before commit rolls back both `audit_decisions` and `chain_state`. The single UTC ISO-8601 timestamp generated inside the append transaction is hashed, stored, returned by `POST /api/decide`, and served by `GET /api/audit/{audit_id}`.
+- **Versioned migrations:** Alembic manages schema evolution (`0001_legacy_baseline` -> `0002_audit_integrity_v2`).
+- **Privacy minimization by default:** `STORE_RAW_PROMPT` and `STORE_RAW_CONTEXT` default to `false`; only SHA-256 digests and prompt length are stored unless raw storage is explicitly opted in. Structured logs redact sensitive keys and token patterns.
+- **Bounded pagination:** Both `/api/audit/history/all` and `/api/audit/escalations/all` require bounded `limit` (`1..200`, default `50`) and `offset` (`>= 0`), returning a paginated envelope (`items`, `total`, `limit`, `offset`, `has_more`, `next_offset`).
 
-> Production-grade AI decision logging system. Every LLM call produces a traceable audit record with reasoning chain, confidence score, hash-chained integrity, and automated escalation for low-confidence decisions.
-
-[![Python](https://img.shields.io/badge/Python-3.11-blue?style=flat-square&logo=python)]()
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.111-green?style=flat-square&logo=fastapi)]()
-[![License](https://img.shields.io/badge/License-MIT-yellow?style=flat-square)](LICENSE)
-[![CI](https://github.com/theprashantdev/decision-audit-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/theprashantdev/decision-audit-engine/actions/workflows/ci.yml)
-
-## What It Does
-
-Every call to `/api/decide` does four things in sequence:
-1. Sends the prompt and context to an LLM via OpenRouter
-2. Extracts a structured decision: label, confidence score, reasoning trace
-3. Writes an audit record to the database with a SHA-256 hash chained to the previous entry
-4. Escalates automatically if confidence falls below the configured threshold
-
-The result is an immutable, tamper-evident log of every AI decision your system makes — queryable, auditable, and explainable to anyone who wasn't in the room.
+### Known Limitations
+- **Tamper-evident, not immutable:** A SHA-256 hash chain stored in a mutable database cannot prevent deletion, truncation, or full history rewriting by someone with database write access. Without an **independently retained trusted checkpoint** (`head_seq` and `head_hash` stored outside the database), a rewritten history can appear internally consistent. Use `GET /api/audit/checkpoint` to store checkpoints externally and `GET /api/audit/verify` with `expected_head_seq` and `expected_head_hash` to detect rollback or replacement.
+- **Uncalibrated confidence scores:** `confidence` is an uncalibrated model-supplied score in `[0.0, 1.0]`, not a calibrated probability of correctness.
+- **Model-provided rationales:** `reasoning` is a model-provided rationale, not proof of internal model reasoning or causal fidelity.
+- **Single-node SQLite baseline:** Only SQLite is reproducibly tested and supported in this baseline. PostgreSQL / `asyncpg` support was removed until it can be reproducibly tested in this workflow.
+- **Single-key auth model:** One service-level `API_KEY` guards `/api/*` (no multi-tenant RBAC, per-user keys, or rate limiting).
+- **Offline deterministic provider:** `PROVIDER_MODE=deterministic` exists solely for credential-free verification and demonstrations; its outputs are rule-based and are **not** evidence of real AI accuracy. It is rejected when `APP_ENV=production`.
+- **Legacy v1 hash coverage:** Migrated `schema_version = 1` records retain their original digest, which only covered `{id, decision, confidence, prompt}` plus `prev_hash`.
+- **Framework note:** Uses Starlette 1.x directly with pure-Python Pydantic 1.10.27 (instead of older FastAPI pinning vulnerable `starlette < 1.3.1`, and avoiding Rust `pydantic-core` builds on constrained platforms). An OpenAPI 3.0.3 schema is served at `/openapi.json`.
 
 ## API Endpoints
 
-| Method | Path | Description |
-|--------|------|-------------|
-| `POST` | `/api/decide` | Submit a prompt, get a decision + audit record |
-| `GET` | `/api/audit/{id}` | Retrieve a specific audit record by ID |
-| `GET` | `/api/audit/history/all` | List all decisions (paginated, default 50) |
-| `GET` | `/api/audit/escalations/all` | List only escalated decisions |
-| `GET` | `/health` | Health check |
+| Method | Path | Auth | Description |
+|--------|------|------|-------------|
+| `GET` | `/` | Public | Minimal service identity |
+| `GET` | `/health` | Public | Liveness and schema readiness (`200` / `503`) |
+| `GET` | `/openapi.json` | Public | OpenAPI 3.0.3 schema |
+| `POST` | `/api/decide` | API Key | Validate input/provider response, escalate if `< threshold`, persist chained record |
+| `GET` | `/api/audit/history/all` | API Key | Paginated decision history (`seq DESC`, `limit` 1–200, `offset >= 0`) |
+| `GET` | `/api/audit/escalations/all` | API Key | Paginated escalated decisions (`seq DESC`, `limit` 1–200, `offset >= 0`) |
+| `GET` | `/api/audit/verify` | API Key | Verify full chain integrity and optional `expected_head_seq`/`expected_head_hash` (`mode=exact\|prefix`) |
+| `GET` | `/api/audit/checkpoint` | API Key | Export current `(head_seq, head_hash)` checkpoint for external retention |
+| `GET` | `/api/audit/{audit_id}` | API Key | Retrieve a single audit record by ID |
+
+### Authentication
+Pass the configured `API_KEY` using either header:
+- `X-API-Key: <API_KEY>`
+- `Authorization: Bearer <API_KEY>`
+
+If both headers are provided and do not match, the request is rejected with `401`.
 
 ## Quick Start
 
 ```bash
-git clone https://github.com/theprashantdev/decision-audit-engine
-cd decision-audit-engine
-pip install -r requirements.txt
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
 cp .env.example .env
-# Edit .env — set OPENROUTER_API_KEY and DATABASE_URL
-uvicorn app.main:app --host 0.0.0.0 --port 8000
+# Edit .env and set API_KEY (and OPENROUTER_API_KEY for PROVIDER_MODE=openrouter)
+alembic upgrade head
+uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-Open **http://localhost:8000/docs** for the interactive API docs.
+## Offline Deterministic Demonstration
 
-## Environment Variables
-
-```env
-OPENROUTER_API_KEY=your_openrouter_api_key_here
-OPENROUTER_MODEL=openai/gpt-4o-mini
-DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/audit_engine
-ESCALATION_THRESHOLD=0.75
-APP_ENV=development
-SECRET_KEY=change_this_in_production
-```
-
-For local development without PostgreSQL, use SQLite:
-```env
-DATABASE_URL=sqlite+aiosqlite:///./audit.db
-```
-
-## Running Tests
-
-Tests use SQLite in-memory — no database setup required.
+No API keys or network access required:
 
 ```bash
+python -m scripts.demo_offline
+```
+
+The demo runs migrations on a temporary SQLite database, shows unauthenticated rejection (`401`), records normal/escalated/zero-threshold decisions, rejects malformed provider output (`502`), exports a checkpoint, verifies timestamp consistency, detects direct record tampering, and demonstrates why an external checkpoint is required to detect truncated history.
+
+## Verification Commands
+
+```bash
+pip check
+flake8 app tests scripts migrations
+mypy app tests scripts
+DATABASE_URL=sqlite:///$TMPDIR/mig_check.db alembic upgrade head
 pytest --tb=short -v
-```
-
-## Docker
-
-```bash
-docker build -t decision-audit-engine .
-docker run -p 8000:8000 --env-file .env decision-audit-engine
-```
-
-## Example Request
-
-```bash
-curl -X POST http://localhost:8000/api/decide \
-  -H 'Content-Type: application/json' \
-  -d '{"prompt": "Should we approve this loan application?", "context": {"credit_score": 720, "income": 85000}}'
-```
-
-```json
-{
-  "decision": "APPROVE",
-  "confidence": 0.89,
-  "reasoning": "Credit score above threshold and income sufficient for requested amount.",
-  "escalated": false,
-  "escalation_reason": null,
-  "audit_id": "aud_3f9a1c2b7d4e",
-  "timestamp": "2026-06-14T06:00:00.000000+00:00"
-}
-```
-
-## Architecture
-
-```
-POST /api/decide
-       │
-       ▼
-  Input Validation (Pydantic)
-       │
-       ▼
-  OpenRouter LLM Call
-  (decision + confidence + reasoning)
-       │
-       ▼
-  Escalation Check
-  (confidence < threshold?)
-       │
-       ▼
-  Hash Chain
-  SHA-256(entry_data + prev_hash)
-       │
-       ▼
-  Write to Database
-  (AuditDecision record)
-       │
-       ▼
-  Return Response
+python -m scripts.demo_offline
+pip-audit -r requirements.txt
+docker build -t decision-audit-engine:ci .
 ```
 
 ## Project Structure
@@ -134,25 +89,43 @@ POST /api/decide
 decision-audit-engine/
 ├── app/
 │   ├── core/
-│   │   └── config.py          # Pydantic settings
+│   │   ├── config.py          # Validated env settings loader
+│   │   ├── errors.py          # Typed errors and stable public codes
+│   │   ├── logging.py         # Structured JSON logging with redaction
+│   │   └── security.py        # Constant-time API key auth boundary
 │   ├── db/
-│   │   ├── models.py           # SQLAlchemy models + hash logic
-│   │   └── session.py          # Async engine + session factory
+│   │   ├── integrity.py       # Canonical JSON, SHA-256, UTC timestamps, v1/v2 digests
+│   │   ├── models.py          # SQLAlchemy models + uniqueness/check constraints
+│   │   ├── repository.py      # Serialized BEGIN IMMEDIATE append, pagination, verify, checkpoint
+│   │   └── session.py         # SQLite engine PRAGMAs and Alembic helper
 │   ├── engine/
-│   │   ├── decider.py          # OpenRouter LLM call
-│   │   └── escalator.py        # Confidence threshold logic
-│   ├── routes/
-│   │   ├── decide.py           # POST /api/decide
-│   │   └── audit.py            # GET /api/audit/*
-│   └── main.py                 # FastAPI app + lifespan
+│   │   ├── decider.py         # Strict OpenRouter provider + offline deterministic provider
+│   │   ├── escalator.py       # Explicit threshold logic (including 0.0)
+│   │   └── schemas.py         # Strict JSON and provider output validation
+│   ├── main.py                # Starlette 1.x app, routes, middleware, OpenAPI schema
+│   └── schemas.py             # API request/response models
+├── migrations/
+│   ├── env.py
+│   └── versions/
+│       ├── 0001_legacy_baseline.py
+│       └── 0002_audit_integrity_v2.py
+├── scripts/
+│   └── demo_offline.py        # Credential-free end-to-end demonstration
 ├── tests/
-│   └── test_decide.py
-├── conftest.py                  # SQLite test fixtures
-├── pytest.ini
-├── requirements.txt
+│   ├── conftest.py
+│   ├── test_api_auth_and_validation.py
+│   ├── test_migrations.py
+│   └── test_persistence_and_integrity.py
+├── alembic.ini
 ├── Dockerfile
-└── .env.example
+├── pyproject.toml
+├── requirements.txt
+└── requirements-dev.txt
 ```
+
+## Existing External Deployment Note
+
+Previous revisions of this README referenced `https://decision-audit-engine-1.onrender.com`. That external deployment is not updated automatically by local commits and has not been modified or verified as part of this local engineering upgrade.
 
 ## License
 
