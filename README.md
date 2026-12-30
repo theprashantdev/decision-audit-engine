@@ -221,4 +221,4 @@ Previous revisions of this README referenced `https://decision-audit-engine-1.on
 
 ## License
 
-MIT © [Prashant Raj](https://github.com/theprashantdev)
+MIT © [Prashant Kumar](https://github.com/theprashantdev)
