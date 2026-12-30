@@ -6,19 +6,53 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
-  test:
-    runs-on: ubuntu-latest
+  verify:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
+          cache: pip
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          pip check
 
-      - name: Run tests
+      - name: Lint with flake8
+        run: flake8 app tests scripts migrations
+
+      - name: Type check with mypy
+        run: mypy app tests scripts
+
+      - name: Verify database migrations on clean SQLite DB
+        env:
+          DATABASE_URL: sqlite:////tmp/ci_migration_check.db
+        run: |
+          rm -f /tmp/ci_migration_check.db
+          alembic upgrade head
+          alembic current
+          alembic downgrade 0001_legacy_baseline
+          alembic upgrade head
+          alembic current
+          rm -f /tmp/ci_migration_check.db
+
+      - name: Run integration and concurrency tests
         run: pytest --tb=short -v
+
+      - name: Run credential-free offline demonstration
+        run: python -m scripts.demo_offline
+
+      - name: Dependency vulnerability scan
+        run: pip-audit -r requirements.txt
+
+      - name: Build Docker image
+        run: docker build -t decision-audit-engine:ci .

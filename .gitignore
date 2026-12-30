@@ -5,6 +5,8 @@ dist/
 build/
 .env
 *.db
+*.db-wal
+*.db-shm
 *.sqlite3
 .pytest_cache/
 .mypy_cache/
