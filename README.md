@@ -1,8 +1,38 @@
 # Decision Audit Engine
 
-A lightweight Python service for structured decision recording, canonical SHA-256 hash chaining, integrity verification, checkpoint export, and configurable confidence-threshold escalation.
+**Tamper-evident decision logging API with serialized SQLite hash chaining, externally retained checkpoint verification, and explicit escalation thresholds.**
+
+[Quick Start](#offline-deterministic-demonstration) · [Demo Output](#captured-demo-output) · [Architecture](#architecture) · [CI Evidence](#verification-evidence) · [Limitations](#known-limitations)
 
 > **Scope & Status:** This repository provides a **tamper-evident** (not immutable) SQLite-backed decision log with API-key authentication and automated verification tests. It is **not** claimed to be enterprise-ready or compliant with any specific regulatory framework.
+
+## Problem Solved
+
+Teams recording automated or model-assisted decisions often append rows without integrity chaining, persist malformed provider responses, treat `threshold: 0.0` as falsy, store raw sensitive prompts by default, or assume a hash chain inside a mutable database prevents rollback/truncation.
+
+### What This Repository Implements & Practical Use Case
+
+For backend services needing verifiable, privacy-minimized decision trails and human-review escalation rules on a single SQLite node, this service implements:
+
+- Constant-time API-key auth on `/api/*` (fails closed with `503` if `API_KEY` is unset).
+- Strict JSON (`NaN`/`Infinity` rejected) and exact provider schema validation before any database write.
+- Explicit confidence-threshold escalation (honoring `0.0`), serialized `BEGIN IMMEDIATE` appends with WAL + `synchronous = FULL`, and canonical `schema_version = 2` SHA-256 hash chaining.
+- External checkpoint export (`/api/audit/checkpoint`) and exact/prefix verification (`/api/audit/verify`) to detect direct tampering *and* history rollback/truncation.
+- Versioned Alembic migrations (`0001_legacy_baseline` -> `0002_audit_integrity_v2`) and a credential-free offline demo.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    REQ["Client (POST /api/decide | GET /api/audit/*)"] --> AUTH["API Key Auth\n(X-API-Key / Bearer, hmac.compare_digest;\n503 if API_KEY unset)"]
+    AUTH --> VAL["Strict JSON & Request Validation\n(size caps, reject NaN/Infinity)"]
+    VAL --> PROV["Decision Provider\n(DeterministicOfflineProvider or OpenRouter)"]
+    PROV --> PVAL["Exact Provider Schema Validation\n(decision, confidence, reasoning -> else 502)"]
+    PVAL --> ESC["Threshold Escalator\n(explicit 0.0 honored; confidence < threshold)"]
+    ESC --> TX["Serialized SQLite Append\n(BEGIN IMMEDIATE, WAL, synchronous=FULL,\nsingleton chain_state, canonical v2 SHA-256)"]
+    TX --> DB["audit_decisions + chain_state\n(SHA-256 prompt/context digests by default)"]
+    DB --> VER["GET /api/audit/checkpoint & /api/audit/verify\n(detect row tampering & rollback with external checkpoint)"]
+```
 
 ## Guarantees and Limitations
 
@@ -62,13 +92,75 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 ## Offline Deterministic Demonstration
 
-No API keys or network access required:
+No API keys or network access required (runs migrations on a temporary SQLite database):
 
 ```bash
 python -m scripts.demo_offline
 ```
 
-The demo runs migrations on a temporary SQLite database, shows unauthenticated rejection (`401`), records normal/escalated/zero-threshold decisions, rejects malformed provider output (`502`), exports a checkpoint, verifies timestamp consistency, detects direct record tampering, and demonstrates why an external checkpoint is required to detect truncated history.
+The demo shows unauthenticated rejection (`401`), records normal/escalated/zero-threshold decisions, rejects malformed provider output (`502`), exports a checkpoint, verifies timestamp consistency, detects direct record tampering, and demonstrates why an external checkpoint is required to detect truncated history.
+
+### Captured Demo Output
+
+Excerpt from running `python -m scripts.demo_offline` on commit `885c177` (abbreviated to highlight tamper and truncation detection):
+
+```json
+// Step 9: Verify chain after deliberate SQLite UPDATE on seq=2 (detected)
+{
+  "checkpoint_mode": "exact",
+  "checkpoint_verified": true,
+  "errors": [
+    {
+      "audit_id": "aud_ea99be2ad78548eaa629",
+      "code": "entry_hash_mismatch",
+      "detail": "Record entry_hash does not match canonical v2 digest.",
+      "seq": 2
+    }
+  ],
+  "head_seq": 3,
+  "record_count": 3,
+  "valid": false
+}
+
+// Step 10a: Verify truncated history WITHOUT external checkpoint (appears internally valid)
+{
+  "checkpoint_verified": null,
+  "errors": [],
+  "head_seq": 2,
+  "record_count": 2,
+  "valid": true
+}
+
+// Step 10b: Verify truncated history WITH retained external checkpoint (detected)
+{
+  "checkpoint_mode": "exact",
+  "checkpoint_verified": false,
+  "errors": [
+    {
+      "audit_id": null,
+      "code": "checkpoint_mismatch",
+      "detail": "Observed head (2, 36448b6d4d353ce578024d41431830eb6325f1da555b774952293a514ffaa4df) does not match expected exact checkpoint (3, 62d04994446ff0b6b70d7bde0c828eab0862dfedd3e6085460d5fd241de29e17).",
+      "seq": 2
+    }
+  ],
+  "head_seq": 2,
+  "record_count": 2,
+  "valid": false
+}
+```
+
+## Verification Evidence
+
+Latest verified `main`-branch GitHub Actions run: [CI Run #52747292320](https://github.com/theprashantdev/decision-audit-engine/actions/runs/52747292320) (commit `885c177`, December 30, 2026, Python `3.12` on `ubuntu-24.04` — passed):
+
+| Check | Result |
+|---|---|
+| `pip check` / `flake8` / `mypy` | Passed |
+| Alembic `upgrade head` -> `downgrade 0001_legacy_baseline` -> `upgrade head` | Passed |
+| `pytest --tb=short -v` | **54 passed in 1.49s** |
+| `python -m scripts.demo_offline` | Passed |
+| `pip-audit -r requirements.txt` | `No known vulnerabilities found` |
+| `docker build -t decision-audit-engine:ci .` | Passed |
 
 ## Verification Commands
 
